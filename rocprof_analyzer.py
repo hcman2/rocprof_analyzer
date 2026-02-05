@@ -305,6 +305,31 @@ def extract_instruction_name(instruction_str):
     return ""
 
 
+def normalize_instruction_op(instruction_name):
+    """
+    Normalize instruction name by removing encoding suffixes.
+    
+    For example:
+        v_or_b32_e32 -> v_or_b32
+        v_or_b32_e64 -> v_or_b32
+        s_add_u32 -> s_add_u32 (no change)
+    
+    Args:
+        instruction_name: Full instruction name (e.g., "v_or_b32_e32")
+        
+    Returns:
+        Normalized instruction name (e.g., "v_or_b32")
+    """
+    # Common encoding suffixes in GCN/RDNA instructions
+    encoding_suffixes = ['_e32', '_e64', '_dpp', '_sdwa']
+    
+    for suffix in encoding_suffixes:
+        if instruction_name.endswith(suffix):
+            return instruction_name[:-len(suffix)]
+    
+    return instruction_name
+
+
 def parse_cycle_from_line(line):
     """
     Parse cycle number from assembly line comment like "<This is 10-cycle>".
@@ -328,12 +353,23 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
     Args:
         metrics_csv: Path to extracted metrics CSV file
         output_file: Path to output comparison file
+        
+    Returns:
+        Dictionary with total cycle statistics: {
+            'total_profiling_latency': float,
+            'total_assembly_cycle': int,
+            'total_rows': int
+        }
     """
     print(f"\nComparing profiling data with assembly cycle annotations...")
     
     comparison_results = []
     prev_quad_cycle = 0
     warnings = []
+    
+    # Track total cycles
+    total_profiling_latency = 0.0
+    total_assembly_cycle = 0
     
     try:
         with open(metrics_csv, 'r') as f:
@@ -347,6 +383,8 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
                 
                 # Extract instruction name
                 inst_name = extract_instruction_name(instruction)
+                # Normalize instruction for comparison
+                inst_name_normalized = normalize_instruction_op(inst_name)
                 
                 # Parse source file and line number
                 filepath, line_num = extract_source_info(source)
@@ -360,9 +398,18 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
                     with open(filepath, 'r') as src_file:
                         for curr_line_num, line in enumerate(src_file, start=1):
                             if curr_line_num == line_num:
-                                # Check if instruction matches
-                                if inst_name not in line:
-                                    warnings.append(f"Row {row_idx}: Instruction '{inst_name}' not found in {filepath}:{line_num}")
+                                # Check if instruction matches (using normalized names)
+                                # Extract instruction from assembly line and normalize it
+                                line_parts = line.strip().split()
+                                if not line_parts:
+                                    warnings.append(f"Row {row_idx}: Empty line at {filepath}:{line_num}")
+                                    break
+                                
+                                line_inst = line_parts[0]
+                                line_inst_normalized = normalize_instruction_op(line_inst)
+                                
+                                if inst_name_normalized != line_inst_normalized:
+                                    warnings.append(f"Row {row_idx}: Instruction mismatch - CSV: '{inst_name}' ({inst_name_normalized}), ASM: '{line_inst}' ({line_inst_normalized}) at {filepath}:{line_num}")
                                     break
                                 
                                 # Extract cycle from comment
@@ -418,6 +465,10 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
                                     'Difference': f"{latency_per_hit - actual_cycle:.2f}"
                                 })
                                 
+                                # Accumulate totals
+                                total_profiling_latency += latency_per_hit
+                                total_assembly_cycle += actual_cycle
+                                
                                 # Update previous quad cycle
                                 prev_quad_cycle = quad_cycle
                                 break
@@ -449,6 +500,9 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
             print(f"  Matches: {matches}")
             print(f"  Mismatches: {mismatches}")
             print(f"  No annotation: {no_annotation}")
+            print(f"  Total Profiling Latency (Latency/Hitcount sum): {total_profiling_latency:.2f}")
+            print(f"  Total Assembly Cycle (ActualCycle sum): {total_assembly_cycle}")
+            print(f"  Difference: {total_profiling_latency - total_assembly_cycle:.2f}")
         
         # Print warnings
         if warnings:
@@ -457,11 +511,23 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
                 print(f"  {warning}")
             if len(warnings) > 10:
                 print(f"  ... and {len(warnings) - 10} more warnings")
+        
+        # Return total cycle statistics
+        return {
+            'total_profiling_latency': total_profiling_latency,
+            'total_assembly_cycle': total_assembly_cycle,
+            'total_rows': len(comparison_results)
+        }
     
     except Exception as e:
         print(f"Error during cycle comparison: {e}")
         import traceback
         traceback.print_exc()
+        return {
+            'total_profiling_latency': 0.0,
+            'total_assembly_cycle': 0,
+            'total_rows': 0
+        }
 
 
 def main():
@@ -502,7 +568,6 @@ def main():
     BUILD_DIR = args.build_dir
     
     BUILD_COMMAND = f"./build_tmp/Tensile.sh {YAML_CONFIG} {BUILD_DIR}"
-    BENCHMARK_PATH = f"./{BUILD_DIR}/1_BenchmarkProblems/Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_00/00_Final/build/run.sh"
     
     # Start label and end marker to search for in assembly files
     LABEL_PATTERN = "label_LoopBeginL"
@@ -515,12 +580,26 @@ def main():
     print(f"  Output Dir: {OUTPUT_DIR}")
     print(f"  Build Dir: {BUILD_DIR}")
     print(f"  Build Command: {BUILD_COMMAND}")
-    print(f"  Benchmark Path: {BENCHMARK_PATH}")
     print()
     
-    # Step 0: Clean up previous output directory
+    # Step 0: Clean up previous build directory
     print("=" * 80)
-    print("Step 0: Cleaning up previous output directory")
+    print("Step 0: Cleaning up previous build directory")
+    print("=" * 80)
+    
+    if os.path.exists(BUILD_DIR):
+        print(f"Removing existing build directory: {BUILD_DIR}")
+        try:
+            shutil.rmtree(BUILD_DIR)
+            print(f"Successfully removed {BUILD_DIR}")
+        except Exception as e:
+            print(f"Warning: Failed to remove {BUILD_DIR}: {e}")
+    else:
+        print(f"Build directory {BUILD_DIR} does not exist, no cleanup needed")
+    
+    # Step 0b: Clean up previous output directory
+    print("\n" + "=" * 80)
+    print("Step 0b: Cleaning up previous output directory")
     print("=" * 80)
     
     if os.path.exists(OUTPUT_DIR):
@@ -542,6 +621,27 @@ def main():
         print("Failed to execute build command. Exiting.")
         sys.exit(1)
     
+    # Step 1b: Find benchmark run.sh file
+    print("\n" + "=" * 80)
+    print("Step 1b: Finding benchmark run.sh file")
+    print("=" * 80)
+    
+    benchmark_pattern = f"./{BUILD_DIR}/1_BenchmarkProblems/Cijk_*/00_Final/build/run.sh"
+    benchmark_matches = glob.glob(benchmark_pattern)
+    
+    if not benchmark_matches:
+        print(f"Error: No benchmark file found matching pattern: {benchmark_pattern}")
+        sys.exit(1)
+    
+    if len(benchmark_matches) > 1:
+        print(f"Warning: Multiple benchmark files found:")
+        for match in benchmark_matches:
+            print(f"  - {match}")
+        print(f"Using the first one: {benchmark_matches[0]}")
+    
+    BENCHMARK_PATH = benchmark_matches[0]
+    print(f"Found benchmark: {BENCHMARK_PATH}")
+    
     # Step 2: Parse Device from YAML config
     print("\n" + "=" * 80)
     print("Step 2: Parsing Device index from YAML config")
@@ -553,6 +653,7 @@ def main():
     print("\n" + "=" * 80)
     print(f"Step 3: Running rocprofv3 command with GPU index {gpu_index}")
     print("=" * 80)
+    print(f"Using benchmark: {BENCHMARK_PATH}")
     
     if not run_rocprof_command(INPUT_JSON, OUTPUT_DIR, BENCHMARK_PATH, gpu_index):
         print("Failed to execute rocprof command. Exiting.")
@@ -640,6 +741,8 @@ def main():
     print("=" * 80)
     
     # Step 6: Compare cycles with profiling data for each processed kernel
+    kernel_cycle_summaries = []  # Store cycle summaries for each kernel
+    
     if success:
         print("\n" + "=" * 80)
         print("Step 6: Comparing cycles with profiling data")
@@ -653,7 +756,48 @@ def main():
             comparison_file = os.path.join(OUTPUT_DIR, f"cycle_comparison_{kernel_name}.csv")
             
             print(f"\nProcessing kernel: {kernel_basename}")
-            compare_cycles_with_profiling(metrics_file, comparison_file)
+            cycle_stats = compare_cycles_with_profiling(metrics_file, comparison_file)
+            
+            # Store summary for this kernel
+            if cycle_stats:
+                kernel_cycle_summaries.append({
+                    'Kernel': kernel_basename,
+                    'Total_Profiling_Latency': cycle_stats['total_profiling_latency'],
+                    'Total_Assembly_Cycle': cycle_stats['total_assembly_cycle'],
+                    'Difference': cycle_stats['total_profiling_latency'] - cycle_stats['total_assembly_cycle'],
+                    'Total_Rows': cycle_stats['total_rows']
+                })
+        
+        # Write cycle summary file
+        if kernel_cycle_summaries:
+            summary_file = os.path.join(OUTPUT_DIR, "total_cycle_summary.csv")
+            print("\n" + "=" * 80)
+            print("Writing total cycle summary file")
+            print("=" * 80)
+            
+            with open(summary_file, 'w', newline='') as f:
+                fieldnames = ['Kernel', 'Total_Profiling_Latency', 'Total_Assembly_Cycle', 
+                             'Difference', 'Total_Rows']
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(kernel_cycle_summaries)
+            
+            print(f"✓ Total cycle summary written to {summary_file}")
+            print(f"\nKernel-by-Kernel Summary:")
+            for summary in kernel_cycle_summaries:
+                print(f"  {summary['Kernel']}:")
+                print(f"    Profiling Latency: {summary['Total_Profiling_Latency']:.2f}")
+                print(f"    Assembly Cycle: {summary['Total_Assembly_Cycle']}")
+                print(f"    Difference: {summary['Difference']:.2f}")
+            
+            # Calculate grand total if multiple kernels
+            if len(kernel_cycle_summaries) > 1:
+                grand_total_profiling = sum(s['Total_Profiling_Latency'] for s in kernel_cycle_summaries)
+                grand_total_assembly = sum(s['Total_Assembly_Cycle'] for s in kernel_cycle_summaries)
+                print(f"\nGrand Total (All Kernels):")
+                print(f"  Total Profiling Latency: {grand_total_profiling:.2f}")
+                print(f"  Total Assembly Cycle: {grand_total_assembly}")
+                print(f"  Difference: {grand_total_profiling - grand_total_assembly:.2f}")
         
         # Final summary
         print("\n" + "=" * 80)
@@ -670,6 +814,28 @@ def main():
             print(f"\nKernel: {kernel_basename}")
             print(f"  Metrics CSV: {os.path.basename(metrics_file)}")
             print(f"  Comparison CSV: {os.path.basename(comparison_file)}")
+        
+        print(f"\nTotal Cycle Summary: total_cycle_summary.csv")
+        
+        # Step 7: Clean up extracted_metrics_* files
+        print("\n" + "=" * 80)
+        print("Step 7: Cleaning up temporary extracted_metrics_* files")
+        print("=" * 80)
+        
+        extracted_metrics_pattern = os.path.join(OUTPUT_DIR, "extracted_metrics_*.csv")
+        extracted_metrics_files = glob.glob(extracted_metrics_pattern)
+        
+        if extracted_metrics_files:
+            print(f"Found {len(extracted_metrics_files)} extracted_metrics_* file(s) to delete:")
+            for metrics_file in extracted_metrics_files:
+                try:
+                    os.remove(metrics_file)
+                    print(f"  ✓ Deleted: {os.path.basename(metrics_file)}")
+                except Exception as e:
+                    print(f"  ✗ Failed to delete {os.path.basename(metrics_file)}: {e}")
+            print("Cleanup complete!")
+        else:
+            print("No extracted_metrics_* files found to delete")
 
 
 if __name__ == "__main__":
