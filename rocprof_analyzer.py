@@ -330,6 +330,58 @@ def normalize_instruction_op(instruction_name):
     return instruction_name
 
 
+def extract_instruction_type(instruction_name):
+    """
+    Extract instruction type from instruction name.
+    
+    For example:
+        ds_read_b32 -> ds_read
+        ds_write_b32 -> ds_write
+        buffer_load_dword -> buffer_load
+        v_mfma_f32_16x16x16_f16 -> v_mfma
+        s_load_dword -> s_load
+        v_add_u32 -> v_add
+    
+    Args:
+        instruction_name: Normalized instruction name (e.g., "ds_read_b32")
+        
+    Returns:
+        Instruction type (e.g., "ds_read")
+    """
+    # Split by underscore
+    parts = instruction_name.split('_')
+    
+    if len(parts) >= 2:
+        # For instructions with prefix (v_, s_, ds_, buffer_)
+        # Return prefix + first operation part
+        prefix = parts[0]
+        operation = parts[1]
+        
+        # Special cases for common instruction types
+        if prefix == 'ds' and operation in ['read', 'write']:
+            return f"{prefix}_{operation}"
+        elif prefix == 'buffer' and operation in ['load', 'store']:
+            return f"{prefix}_{operation}"
+        elif prefix == 'v' and operation == 'mfma':
+            return 'v_mfma'
+        elif prefix in ['v', 's']:
+            # For v_* and s_* instructions, return prefix_operation
+            return f"{prefix}_{operation}"
+        elif prefix == 'ds':
+            # For ds_* instructions, return ds_operation
+            return f"{prefix}_{operation}"
+        elif prefix == 'buffer':
+            # For buffer_* instructions, return buffer_operation
+            return f"{prefix}_{operation}"
+    
+    # Fallback: return first part if it starts with known prefix
+    if instruction_name.startswith(('v_', 's_', 'ds_', 'buffer_')):
+        return parts[0] if parts else instruction_name
+    
+    # Default: return the instruction name as-is
+    return instruction_name
+
+
 def parse_cycle_from_line(line):
     """
     Parse cycle number from assembly line comment like "<This is 10-cycle>".
@@ -370,6 +422,9 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
     # Track total cycles
     total_profiling_latency = 0.0
     total_assembly_cycle = 0
+    
+    # Track statistics by instruction type
+    instruction_type_stats = {}  # {instruction_type: {'count': int, 'total_diff': float, 'total_profiling': float, 'total_assembly': int}}
     
     try:
         with open(metrics_csv, 'r') as f:
@@ -449,6 +504,7 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
                                 
                                 # Compare
                                 match = "YES" if abs(latency_per_hit - actual_cycle) < 0.01 else "NO"
+                                difference = latency_per_hit - actual_cycle
                                 
                                 comparison_results.append({
                                     'Row': row_idx,
@@ -462,12 +518,28 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
                                     'CycleDiff': cycle_diff,
                                     'ActualCycle': actual_cycle,
                                     'Match': match,
-                                    'Difference': f"{latency_per_hit - actual_cycle:.2f}"
+                                    'Difference': f"{difference:.2f}"
                                 })
                                 
                                 # Accumulate totals
                                 total_profiling_latency += latency_per_hit
                                 total_assembly_cycle += actual_cycle
+                                
+                                # Accumulate statistics by instruction type
+                                inst_type = extract_instruction_type(inst_name_normalized)
+                                if inst_type not in instruction_type_stats:
+                                    instruction_type_stats[inst_type] = {
+                                        'count': 0,
+                                        'total_diff': 0.0,
+                                        'total_profiling': 0.0,
+                                        'total_assembly': 0,
+                                        'abs_total_diff': 0.0
+                                    }
+                                instruction_type_stats[inst_type]['count'] += 1
+                                instruction_type_stats[inst_type]['total_diff'] += difference
+                                instruction_type_stats[inst_type]['abs_total_diff'] += abs(difference)
+                                instruction_type_stats[inst_type]['total_profiling'] += latency_per_hit
+                                instruction_type_stats[inst_type]['total_assembly'] += actual_cycle
                                 
                                 # Update previous quad cycle
                                 prev_quad_cycle = quad_cycle
@@ -503,6 +575,12 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
             print(f"  Total Profiling Latency (Latency/Hitcount sum): {total_profiling_latency:.2f}")
             print(f"  Total Assembly Cycle (ActualCycle sum): {total_assembly_cycle}")
             print(f"  Difference: {total_profiling_latency - total_assembly_cycle:.2f}")
+            print(f"  Instruction types found: {len(instruction_type_stats)}")
+            if instruction_type_stats:
+                print(f"  Instruction types: {', '.join(sorted(instruction_type_stats.keys()))}")
+        else:
+            print(f"  No comparison results generated")
+            print(f"  Instruction types found: {len(instruction_type_stats)}")
         
         # Print warnings
         if warnings:
@@ -516,7 +594,8 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
         return {
             'total_profiling_latency': total_profiling_latency,
             'total_assembly_cycle': total_assembly_cycle,
-            'total_rows': len(comparison_results)
+            'total_rows': len(comparison_results),
+            'instruction_type_stats': instruction_type_stats
         }
     
     except Exception as e:
@@ -526,7 +605,8 @@ def compare_cycles_with_profiling(metrics_csv, output_file):
         return {
             'total_profiling_latency': 0.0,
             'total_assembly_cycle': 0,
-            'total_rows': 0
+            'total_rows': 0,
+            'instruction_type_stats': {}
         }
 
 
@@ -558,6 +638,11 @@ def main():
         default='build_sin',
         help='Build directory name (default: build_sin)'
     )
+    parser.add_argument(
+        '--clean-stats',
+        action='store_true',
+        help='Clean up stats_ui*.csv files and ui_output* folders in output directory after processing'
+    )
     
     args = parser.parse_args()
     
@@ -566,6 +651,7 @@ def main():
     INPUT_JSON = args.input_json
     OUTPUT_DIR = args.output_dir
     BUILD_DIR = args.build_dir
+    CLEAN_STATS = args.clean_stats
     
     BUILD_COMMAND = f"./build_tmp/Tensile.sh {YAML_CONFIG} {BUILD_DIR}"
     
@@ -580,6 +666,7 @@ def main():
     print(f"  Output Dir: {OUTPUT_DIR}")
     print(f"  Build Dir: {BUILD_DIR}")
     print(f"  Build Command: {BUILD_COMMAND}")
+    print(f"  Clean Stats: {CLEAN_STATS}")
     print()
     
     # Step 0: Clean up previous build directory
@@ -742,6 +829,7 @@ def main():
     
     # Step 6: Compare cycles with profiling data for each processed kernel
     kernel_cycle_summaries = []  # Store cycle summaries for each kernel
+    all_instruction_type_stats = {}  # Aggregate instruction type stats across all kernels
     
     if success:
         print("\n" + "=" * 80)
@@ -767,6 +855,29 @@ def main():
                     'Difference': cycle_stats['total_profiling_latency'] - cycle_stats['total_assembly_cycle'],
                     'Total_Rows': cycle_stats['total_rows']
                 })
+                
+                # Aggregate instruction type statistics
+                inst_type_stats = cycle_stats.get('instruction_type_stats', {})
+                if inst_type_stats:
+                    print(f"  Found {len(inst_type_stats)} instruction type(s) for this kernel")
+                    for inst_type, stats in inst_type_stats.items():
+                        if inst_type not in all_instruction_type_stats:
+                            all_instruction_type_stats[inst_type] = {
+                                'count': 0,
+                                'total_diff': 0.0,
+                                'total_profiling': 0.0,
+                                'total_assembly': 0,
+                                'abs_total_diff': 0.0
+                            }
+                        all_instruction_type_stats[inst_type]['count'] += stats['count']
+                        all_instruction_type_stats[inst_type]['total_diff'] += stats['total_diff']
+                        all_instruction_type_stats[inst_type]['abs_total_diff'] += stats['abs_total_diff']
+                        all_instruction_type_stats[inst_type]['total_profiling'] += stats['total_profiling']
+                        all_instruction_type_stats[inst_type]['total_assembly'] += stats['total_assembly']
+                else:
+                    print(f"  Warning: No instruction type statistics found for this kernel")
+            else:
+                print(f"  Warning: No cycle statistics returned for this kernel")
         
         # Write cycle summary file
         if kernel_cycle_summaries:
@@ -799,6 +910,60 @@ def main():
                 print(f"  Total Assembly Cycle: {grand_total_assembly}")
                 print(f"  Difference: {grand_total_profiling - grand_total_assembly:.2f}")
         
+        # Write instruction type statistics file
+        print("\n" + "=" * 80)
+        print("Checking instruction type statistics")
+        print("=" * 80)
+        print(f"Total instruction types collected: {len(all_instruction_type_stats)}")
+        
+        if all_instruction_type_stats:
+            inst_type_summary_file = os.path.join(OUTPUT_DIR, "instruction_type_error_summary.csv")
+            print("Writing instruction type error statistics")
+            print("=" * 80)
+            
+            # Prepare data for CSV
+            inst_type_summary_data = []
+            for inst_type, stats in sorted(all_instruction_type_stats.items()):
+                avg_diff = stats['total_diff'] / stats['count'] if stats['count'] > 0 else 0.0
+                avg_abs_diff = stats['abs_total_diff'] / stats['count'] if stats['count'] > 0 else 0.0
+                avg_profiling = stats['total_profiling'] / stats['count'] if stats['count'] > 0 else 0.0
+                avg_assembly = stats['total_assembly'] / stats['count'] if stats['count'] > 0 else 0.0
+                
+                inst_type_summary_data.append({
+                    'Instruction_Type': inst_type,
+                    'Count': stats['count'],
+                    'Total_Profiling_Latency': f"{stats['total_profiling']:.2f}",
+                    'Total_Assembly_Cycle': stats['total_assembly'],
+                    'Total_Difference': f"{stats['total_diff']:.2f}",
+                    'Total_Abs_Difference': f"{stats['abs_total_diff']:.2f}",
+                    'Avg_Profiling_Latency': f"{avg_profiling:.2f}",
+                    'Avg_Assembly_Cycle': f"{avg_assembly:.2f}",
+                    'Avg_Difference': f"{avg_diff:.2f}",
+                    'Avg_Abs_Difference': f"{avg_abs_diff:.2f}"
+                })
+            
+            with open(inst_type_summary_file, 'w', newline='') as f:
+                fieldnames = ['Instruction_Type', 'Count', 'Total_Profiling_Latency', 
+                             'Total_Assembly_Cycle', 'Total_Difference', 'Total_Abs_Difference',
+                             'Avg_Profiling_Latency', 'Avg_Assembly_Cycle', 
+                             'Avg_Difference', 'Avg_Abs_Difference']
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(inst_type_summary_data)
+            
+            print(f"✓ Instruction type error statistics written to {inst_type_summary_file}")
+            print(f"\nInstruction Type Summary (Top 10 by count):")
+            sorted_by_count = sorted(inst_type_summary_data, key=lambda x: int(x['Count']), reverse=True)
+            for item in sorted_by_count[:10]:
+                print(f"  {item['Instruction_Type']}: Count={item['Count']}, "
+                      f"Avg_Diff={item['Avg_Difference']}, "
+                      f"Total_Diff={item['Total_Difference']}")
+        else:
+            print("Warning: No instruction type statistics collected. This may happen if:")
+            print("  - No instructions had cycle annotations")
+            print("  - All instructions were skipped due to mismatches")
+            print("  - No valid comparison results were generated")
+        
         # Final summary
         print("\n" + "=" * 80)
         print("Final Summary")
@@ -816,6 +981,8 @@ def main():
             print(f"  Comparison CSV: {os.path.basename(comparison_file)}")
         
         print(f"\nTotal Cycle Summary: total_cycle_summary.csv")
+        if all_instruction_type_stats:
+            print(f"Instruction Type Error Summary: instruction_type_error_summary.csv")
         
         # Step 7: Clean up extracted_metrics_* files
         print("\n" + "=" * 80)
@@ -836,6 +1003,50 @@ def main():
             print("Cleanup complete!")
         else:
             print("No extracted_metrics_* files found to delete")
+        
+        # Step 8: Clean up stats_ui*.csv files and ui_output* folders (if requested)
+        if CLEAN_STATS:
+            print("\n" + "=" * 80)
+            print("Step 8: Cleaning up stats_ui*.csv files and ui_output* folders")
+            print("=" * 80)
+            
+            # Clean up stats_ui*.csv files
+            stats_ui_pattern = os.path.join(OUTPUT_DIR, "stats_ui*.csv")
+            stats_ui_files = glob.glob(stats_ui_pattern)
+            
+            if stats_ui_files:
+                print(f"Found {len(stats_ui_files)} stats_ui*.csv file(s) to delete:")
+                for stats_file in stats_ui_files:
+                    try:
+                        os.remove(stats_file)
+                        print(f"  ✓ Deleted: {os.path.basename(stats_file)}")
+                    except Exception as e:
+                        print(f"  ✗ Failed to delete {os.path.basename(stats_file)}: {e}")
+                print("Stats UI CSV files cleanup complete!")
+            else:
+                print("No stats_ui*.csv files found to delete")
+            
+            # Clean up ui_output* folders
+            ui_output_pattern = os.path.join(OUTPUT_DIR, "ui_output*")
+            ui_output_dirs = glob.glob(ui_output_pattern)
+            # Filter to only include directories
+            ui_output_dirs = [d for d in ui_output_dirs if os.path.isdir(d)]
+            
+            if ui_output_dirs:
+                print(f"\nFound {len(ui_output_dirs)} ui_output* folder(s) to delete:")
+                for ui_dir in ui_output_dirs:
+                    try:
+                        shutil.rmtree(ui_dir)
+                        print(f"  ✓ Deleted: {os.path.basename(ui_dir)}")
+                    except Exception as e:
+                        print(f"  ✗ Failed to delete {os.path.basename(ui_dir)}: {e}")
+                print("UI output folders cleanup complete!")
+            else:
+                print("No ui_output* folders found to delete")
+        else:
+            print("\n" + "=" * 80)
+            print("Step 8: Skipping stats cleanup (use --clean-stats to enable)")
+            print("=" * 80)
 
 
 if __name__ == "__main__":

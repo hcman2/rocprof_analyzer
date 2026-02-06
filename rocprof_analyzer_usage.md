@@ -6,6 +6,8 @@ This script automates the process of:
 2. Running ROCprof profiling
 3. Extracting metrics from profiling results
 4. Comparing profiling latency with assembly cycle annotations
+5. Generating instruction type error statistics
+6. Cleaning up temporary files (optional)
 
 ## Basic Usage
 
@@ -38,6 +40,7 @@ options:
                         Output directory for profiling results (default: att_continuous_lrs_bc2)
   --build-dir BUILD_DIR
                         Build directory name (default: build_sin)
+  --clean-stats         Clean up stats_ui*.csv files and ui_output* folders in output directory after processing
 ```
 
 ## Examples
@@ -73,6 +76,12 @@ python3 rocprof_analyzer.py my_config.yaml \
   --output-dir my_output \
   --build-dir my_build
 ```
+
+### Example 5: Clean up stats files after processing
+```bash
+python3 rocprof_analyzer.py my_config.yaml --clean-stats
+```
+- Processes normally and cleans up `stats_ui*.csv` files and `ui_output*` folders at the end
 
 ## Output Files
 
