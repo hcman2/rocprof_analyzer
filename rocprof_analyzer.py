@@ -191,28 +191,32 @@ def find_label_in_file(filepath, label_pattern):
 
 def find_end_marker_in_file(filepath, end_marker):
     """
-    Find the end marker in the assembly file and return its line number.
+    Find the last end marker in the assembly file and return its line number.
     
     Args:
         filepath: Path to the source file
         end_marker: End marker string to search for
         
     Returns:
-        Line number (1-indexed) where end marker is found, or None if not found
+        Line number (1-indexed) where the last end marker is found, or None if not found
     """
     if not os.path.exists(filepath):
         print(f"Warning: File not found: {filepath}")
         return None
     
     try:
+        last_line_num = None
         with open(filepath, 'r') as f:
             for line_num, line in enumerate(f, start=1):
                 if end_marker in line:
-                    print(f"Found end marker '{end_marker}' at line {line_num} in {filepath}")
-                    return line_num
+                    last_line_num = line_num
         
-        print(f"Warning: End marker '{end_marker}' not found in {filepath}")
-        return None
+        if last_line_num is not None:
+            print(f"Found last end marker '{end_marker}' at line {last_line_num} in {filepath}")
+            return last_line_num
+        else:
+            print(f"Warning: End marker '{end_marker}' not found in {filepath}")
+            return None
     except Exception as e:
         print(f"Error reading file {filepath}: {e}")
         return None
