@@ -250,6 +250,8 @@ def process_csv_and_extract_metrics(csv_file, output_file, label_pattern, end_ma
                     # Check if we've already found the label lines for this source file
                     if filepath not in source_files_checked:
                         source_files_checked.add(filepath)
+                        print(f"  [Step 5-1] Processing assembly file: {filepath}")
+                        print(f"  [Step 5-1] Assembly filename: {os.path.basename(filepath)}")
                         start_line = find_label_in_file(filepath, label_pattern)
                         end_line = find_end_marker_in_file(filepath, end_marker)
                         
